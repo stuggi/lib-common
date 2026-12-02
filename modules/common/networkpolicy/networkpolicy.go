@@ -20,7 +20,6 @@ package networkpolicy
 import (
 	"context"
 	"fmt"
-	"slices"
 
 	"github.com/openstack-k8s-operators/lib-common/modules/common/helper"
 	"github.com/openstack-k8s-operators/lib-common/modules/common/util"
@@ -29,66 +28,41 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	k8s_errors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
-// normalizedPolicyTypes returns n.PolicyTypes if explicitly set, otherwise
-// computes the same default the Kubernetes API server itself applies when
-// PolicyTypes is omitted: Ingress is always included, and Egress is added
-// only when Egress rules are present. Normalizing here keeps the value we
-// send explicit and stable, so CreateOrPatch never fights the API server's
-// own defaulting (which would otherwise turn an omitted PolicyTypes into a
-// persisted non-nil value, that this mutator would then overwrite back to
-// nil on every subsequent reconcile, producing a perpetual no-op Patch).
-func (n *NetworkPolicy) normalizedPolicyTypes() []networkingv1.PolicyType {
-	if len(n.PolicyTypes) > 0 {
-		return n.PolicyTypes
-	}
-	policyTypes := []networkingv1.PolicyType{networkingv1.PolicyTypeIngress}
-	if len(n.Egress) > 0 {
-		policyTypes = append(policyTypes, networkingv1.PolicyTypeEgress)
-	}
-	return policyTypes
-}
-
-// normalizedPorts returns a copy of ports with a nil Protocol defaulted to
-// TCP, mirroring the Kubernetes API server's own defaulting. A nil slice is
-// preserved as nil, and the input slice is left untouched.
-func normalizedPorts(ports []networkingv1.NetworkPolicyPort) []networkingv1.NetworkPolicyPort {
-	normalizedPorts := slices.Clone(ports)
-	for i := range normalizedPorts {
-		if normalizedPorts[i].Protocol == nil {
-			normalizedPorts[i].Protocol = ProtocolPtr(corev1.ProtocolTCP)
+// normalizePorts defaults a nil Protocol to TCP, the same default the
+// Kubernetes API server applies.
+func normalizePorts(ports []networkingv1.NetworkPolicyPort) {
+	for i := range ports {
+		if ports[i].Protocol == nil {
+			ports[i].Protocol = ptr.To(corev1.ProtocolTCP)
 		}
 	}
-	return normalizedPorts
 }
 
-// normalizedIngress returns a copy of the NetworkPolicy's ingress rules with
-// a nil Protocol on any port defaulted to TCP - the same default the
-// Kubernetes API server applies. Working on a copy (and preserving nil
-// slices) leaves the receiver unchanged, while sending an explicit value
-// keeps CreateOrPatch stable: without it the API server would persist the
-// defaulted TCP, and the mutator would write nil back on every reconcile,
-// producing a perpetual no-op Patch.
-func (n *NetworkPolicy) normalizedIngress() []networkingv1.NetworkPolicyIngressRule {
-	normalizedIngress := slices.Clone(n.Ingress)
-	for i := range normalizedIngress {
-		normalizedIngress[i].Ports = normalizedPorts(normalizedIngress[i].Ports)
+// normalizeSpec applies the defaults the Kubernetes API server itself applies
+// when PolicyTypes is omitted (Ingress always, Egress only when Egress rules
+// are present) and when a port's Protocol is nil (TCP). Sending the explicit
+// values keeps CreateOrPatch stable: without them the API server would persist
+// the defaults, and this mutator would write the unset values back on every
+// reconcile, producing a perpetual no-op Patch. The passed spec must already
+// be a copy owned by the caller.
+func normalizeSpec(spec *networkingv1.NetworkPolicySpec) {
+	if len(spec.PolicyTypes) == 0 {
+		spec.PolicyTypes = []networkingv1.PolicyType{networkingv1.PolicyTypeIngress}
+		if len(spec.Egress) > 0 {
+			spec.PolicyTypes = append(spec.PolicyTypes, networkingv1.PolicyTypeEgress)
+		}
 	}
-	return normalizedIngress
-}
-
-// normalizedEgress returns a copy of the NetworkPolicy's egress rules with a
-// nil Protocol on any port defaulted to TCP, with the same copy/no-mutation
-// semantics as normalizedIngress.
-func (n *NetworkPolicy) normalizedEgress() []networkingv1.NetworkPolicyEgressRule {
-	normalizedEgress := slices.Clone(n.Egress)
-	for i := range normalizedEgress {
-		normalizedEgress[i].Ports = normalizedPorts(normalizedEgress[i].Ports)
+	for i := range spec.Ingress {
+		normalizePorts(spec.Ingress[i].Ports)
 	}
-	return normalizedEgress
+	for i := range spec.Egress {
+		normalizePorts(spec.Egress[i].Ports)
+	}
 }
 
 // CreateOrPatch - creates or patches a NetworkPolicy, reconciles after Xs if
@@ -99,33 +73,30 @@ func (n *NetworkPolicy) CreateOrPatch(
 ) (ctrl.Result, error) {
 	networkPolicy := &networkingv1.NetworkPolicy{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      n.Name,
-			Namespace: n.Namespace,
+			Name:      n.networkPolicy.Name,
+			Namespace: n.networkPolicy.Namespace,
 		},
 	}
 
 	op, err := controllerutil.CreateOrPatch(ctx, h.GetClient(), networkPolicy, func() error {
-		networkPolicy.Labels = util.MergeStringMaps(n.Labels, networkPolicy.Labels)
-		networkPolicy.Annotations = util.MergeStringMaps(n.Annotations, networkPolicy.Annotations)
+		networkPolicy.Labels = util.MergeStringMaps(n.networkPolicy.Labels, networkPolicy.Labels)
+		networkPolicy.Annotations = util.MergeStringMaps(n.networkPolicy.Annotations, networkPolicy.Annotations)
 
-		networkPolicy.Spec = networkingv1.NetworkPolicySpec{
-			PodSelector: n.PodSelector,
-			PolicyTypes: n.normalizedPolicyTypes(),
-			Ingress:     n.normalizedIngress(),
-			Egress:      n.normalizedEgress(),
-		}
+		// operate on a copy, leaving the desired object untouched
+		networkPolicy.Spec = *n.networkPolicy.Spec.DeepCopy()
+		normalizeSpec(&networkPolicy.Spec)
 
 		return controllerutil.SetControllerReference(h.GetBeforeObject(), networkPolicy, h.GetScheme())
 	})
 	if err != nil {
 		if k8s_errors.IsNotFound(err) {
-			h.GetLogger().Info(fmt.Sprintf("NetworkPolicy %s not found, reconcile in %s", n.Name, n.Timeout))
-			return ctrl.Result{RequeueAfter: n.Timeout}, nil
+			h.GetLogger().Info(fmt.Sprintf("NetworkPolicy %s not found, reconcile in %s", networkPolicy.Name, n.timeout))
+			return ctrl.Result{RequeueAfter: n.timeout}, nil
 		}
 		return ctrl.Result{}, err
 	}
 	if op != controllerutil.OperationResultNone {
-		h.GetLogger().Info(fmt.Sprintf("NetworkPolicy %s - %s", n.Name, op))
+		h.GetLogger().Info(fmt.Sprintf("NetworkPolicy %s - %s", networkPolicy.Name, op))
 	}
 
 	return ctrl.Result{}, nil
@@ -138,13 +109,13 @@ func (n *NetworkPolicy) Delete(
 ) error {
 	networkPolicy := &networkingv1.NetworkPolicy{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      n.Name,
-			Namespace: n.Namespace,
+			Name:      n.networkPolicy.Name,
+			Namespace: n.networkPolicy.Namespace,
 		},
 	}
 	err := h.GetClient().Delete(ctx, networkPolicy)
 	if err != nil && !k8s_errors.IsNotFound(err) {
-		return fmt.Errorf("error deleting NetworkPolicy %s: %w", n.Name, err)
+		return fmt.Errorf("error deleting NetworkPolicy %s/%s: %w", n.networkPolicy.Namespace, n.networkPolicy.Name, err)
 	}
 	return nil
 }

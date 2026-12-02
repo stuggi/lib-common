@@ -19,31 +19,23 @@ package networkpolicy
 import (
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 // NetworkPolicy -
 type NetworkPolicy struct {
-	Name        string
-	Namespace   string
-	Labels      map[string]string
-	Annotations map[string]string
-	PodSelector metav1.LabelSelector
-	PolicyTypes []networkingv1.PolicyType
-	Ingress     []networkingv1.NetworkPolicyIngressRule
-	Egress      []networkingv1.NetworkPolicyEgressRule
-	Timeout     time.Duration
+	networkPolicy *networkingv1.NetworkPolicy
+	timeout       time.Duration
 }
 
-// ProtocolPtr returns a pointer to p, for inline use in NetworkPolicyPort literals.
-func ProtocolPtr(p corev1.Protocol) *corev1.Protocol { return &p }
-
-// PortPtr returns a pointer to an IntOrString wrapping port, for inline use
-// in NetworkPolicyPort literals.
-func PortPtr(port int32) *intstr.IntOrString {
-	p := intstr.FromInt32(port)
-	return &p
+// NewNetworkPolicy returns a NetworkPolicy helper for the given object,
+// reconciling after timeout if the object won't exist.
+func NewNetworkPolicy(
+	networkPolicy *networkingv1.NetworkPolicy,
+	timeout time.Duration,
+) *NetworkPolicy {
+	return &NetworkPolicy{
+		networkPolicy: networkPolicy,
+		timeout:       timeout,
+	}
 }
